@@ -150,9 +150,22 @@ async function init(sessionId){
     const ok=await SyncEngine.connectScanner(sessionId);
 
     if(!ok){
-        $('#connect-status').textContent='❌ Không kết nối được — Mở phiên trên máy tính trước!';
-        // Thử lại sau 5s
-        setTimeout(()=>init(sessionId),5000);
+        // Hiện nút thử lại thay vì retry tự động mãi mãi
+        $('#connect-status').innerHTML = `
+            ❌ Chưa kết nối được.<br>
+            <small style="font-size:.85rem;opacity:.85">→ Đảm bảo giáo viên đã mở phiên trên máy tính<br>→ Dùng Chrome/Edge trên điện thoại<br>→ Cả 2 phải có internet</small>`;
+        $('#connect-status').style.lineHeight = '1.6';
+
+        // Thêm nút thử lại
+        const retryBtn = document.createElement('button');
+        retryBtn.className = 'sv-btn sv-btn-gold';
+        retryBtn.style.marginTop = '1rem';
+        retryBtn.textContent = '🔄 Thử kết nối lại';
+        retryBtn.onclick = () => { retryBtn.remove(); init(sessionId); };
+        $('#connect-status').after(retryBtn);
+
+        // Vẫn tự retry sau 8s (không 5s để tránh spam)
+        setTimeout(()=>{ retryBtn.remove(); init(sessionId); }, 8000);
         return;
     }
 
