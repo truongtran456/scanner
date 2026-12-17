@@ -102,7 +102,8 @@ const SyncEngine = {
                 this.peer?.destroy();
                 this.peer=new Peer(undefined,{debug:0,config:{iceServers:[
                     {urls:'stun:stun.l.google.com:19302'},
-                    {urls:'stun:stun1.l.google.com:19302'}
+                    {urls:'stun:stun1.l.google.com:19302'},
+                    {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'}
                 ]}});
                 this.peer.on('open',()=>{
                     const conn=this.peer.connect(hostId,{reliable:true});
@@ -416,7 +417,7 @@ const CardScanner = {
     stream:null, rafId:null, frameCount:0,
     pending:new Map(), confirmed:new Map(), questionKey:null,
     _paused:false,
-    CONFIRM_FRAMES:1,
+    CONFIRM_FRAMES:3, // phải thấy cùng thẻ + cùng hướng ở 3 lần quét liên tiếp mới ghi nhận
 
     _lockKey:(qId,stId)=>`${qId}_${stId}`,
 
@@ -493,9 +494,11 @@ const CardScanner = {
         const seen=new Set();
         for(const hit of hits){seen.add(hit.cardId);this._trackHit(hit,q)}
         for(const[cardId,p]of this.pending){
-            if(!seen.has(cardId)){p.missed=(p.missed||0)+1;if(p.missed>=4)this.pending.delete(cardId)}
+            if(!seen.has(cardId)){p.missed=(p.missed||0)+1;p.frames=Math.max(0,p.frames-1);if(p.missed>=3)this.pending.delete(cardId)}
         }
         if(hits.length){$('#sc-tip').textContent=`🎯 Đang nhận ${hits.length} thẻ...`}
+        else if(this._tipShown!==false){this._tipShown=false;renderScannerUI(appState.session)}
+        if(hits.length)this._tipShown=true;
     },
 
     _trackHit(hit,q){
@@ -593,8 +596,8 @@ const MarkerUtil={
     _buildPatterns(students){
         const patterns=[];
         for(const st of students){
+            // Chỉ dùng mẫu mới (presenter chỉ in mẫu này). Mẫu legacy gây nhận nhầm vật tối bất kỳ.
             patterns.push({student:st,grid:this.getGrid(st.cardNumber),legacy:false});
-            patterns.push({student:st,grid:this.getLegacyGrid(st.cardNumber),legacy:true});
         }
         return patterns;
     },
@@ -659,32 +662,47 @@ const MarkerUtil={
         const offsets=[[.5,.5],[.33,.33],[.67,.33],[.33,.67],[.67,.67]];
         const vals=Array.from({length:n},()=>Array(n).fill(255));
         for(let r=0;r<n;r++)for(let c=0;c<n;c++){let sum=0,count=0;for(const[ou,ov]of offsets){const v=at((c+ou)/n,(r+ov)/n);if(v>=0){sum+=v;count++}}vals[r][c]=count?sum/count:255}
+        // Vùng trắng (quiet zone) nửa ô bên ngoài viền đen
+        const quiet=[];const o=-.5/n,e=1+.5/n;
+        for(let i=0;i<n;i++){const t=(i+.5)/n;quiet.push(at(t,o),at(t,e),at(o,t),at(e,t))}
+        vals.quiet=quiet;
         return vals;
     },
     binarizeCells(vals){
         const flat=[];for(const row of vals)for(const v of row)flat.push(v);
-        const mn=Math.min(...flat);const mx=Math.max(...flat);if(mx-mn<35)return null;
+        const mn=Math.min(...flat);const mx=Math.max(...flat);if(mx-mn<50)return null;
         let threshold=(mn+mx)/2,bestVar=-1;
         for(let t=mn+2;t<mx;t+=3){let sL=0,nL=0,sH=0,nH=0;for(const v of flat){if(v<t){sL+=v;nL++}else{sH+=v;nH++}}if(!nL||!nH)continue;const diff=sL/nL-sH/nH;const vb=nL*nH*diff*diff;if(vb>bestVar){bestVar=vb;threshold=t}}
+        // Viền ngoài thẻ phải là nền sáng, nếu không thì đây chỉ là một vùng tối bất kỳ
+        if(vals.quiet){
+            const q=vals.quiet.filter(v=>v>=0);
+            if(q.length<vals.quiet.length*.75)return null; // thẻ bị cắt mép khung hình
+            const light=q.filter(v=>v>=threshold).length;
+            if(light<q.length*.85)return null;
+        }
         return vals.map(row=>row.map(v=>(v<threshold?1:0)));
     },
-    hasBorderRing(grid){let dark=0;for(let i=0;i<7;i++){dark+=grid[0][i]+grid[6][i];if(i>0&&i<6)dark+=grid[i][0]+grid[i][6]}return dark>=21},
+    hasBorderRing(grid){let dark=0;for(let i=0;i<7;i++){dark+=grid[0][i]+grid[6][i];if(i>0&&i<6)dark+=grid[i][0]+grid[i][6]}return dark>=23},
     matchGrid(sampled,patterns){
+        // Số ô đen trong vùng dữ liệu phải hợp lệ như codebook (6..15)
+        let ones=0;for(const[r,c]of this.DATA_CELLS)ones+=sampled[r][c];
+        if(ones<5||ones>this.DATA_CELLS.length-5)return null;
+        let found=null;
         for(let rot=0;rot<4;rot++){
             const g=this.rotateGrid(sampled,rot);
-            const mA=g[1][1]===1&&g[1][5]===0&&g[5][1]===0&&g[5][5]===0;
-            const lA=g[1][1]===1&&g[1][5]===1&&g[5][1]===1&&g[5][5]===0;
-            if(!mA&&!lA)continue;
+            // Neo định hướng: chỉ 1 góc trong đen, 3 góc còn lại trắng
+            if(!(g[1][1]===1&&g[1][5]===0&&g[5][1]===0&&g[5][5]===0))continue;
             let best=null,secondDist=Infinity;
             for(const p of patterns){
-                if(p.legacy&&!lA)continue;if(!p.legacy&&!mA)continue;
                 let d=0;for(const[r,c]of this.DATA_CELLS)if(g[r][c]!==p.grid[r][c])d++;
                 if(!best||d<best.d){secondDist=best?best.d:secondDist;best={d,student:p.student}}else if(d<secondDist)secondDist=d;
             }
-            if(!best||best.d>4)continue;if(secondDist-best.d<1)continue;
-            return{student:best.student,cardId:best.student.cardId,cardNumber:best.student.cardNumber,orientation:this.ORIENT[rot],dist:best.d};
+            // Codebook cách nhau >=7 ô: chấp nhận sai tối đa 2 ô và phải cách mẫu kế tiếp >=3 ô
+            if(!best||best.d>2)continue;if(secondDist-best.d<3)continue;
+            if(found)return null; // khớp ở 2 hướng khác nhau → mơ hồ, bỏ
+            found={student:best.student,cardId:best.student.cardId,cardNumber:best.student.cardNumber,orientation:this.ORIENT[rot],dist:best.d};
         }
-        return null;
+        return found;
     },
     decodeAll(imageData,width,height,students){
         if(!students?.length)return[];
